@@ -163,7 +163,7 @@ def backfill_missing_icons(repo_map: dict) -> bool:
             except Exception:
                 pass
 
-        if not raw_bytes and gh_repo:
+        if not raw_bytes and gh_repo and not INCLUDE_MANUAL:
             owner = gh_repo.split("/", 1)[0]
             cand_urls = [
                 f"https://raw.githubusercontent.com/{gh_repo}/HEAD/fastlane/metadata/android/en-US/images/icon.png",
@@ -309,6 +309,10 @@ export function getBuildWorkflowYaml({ isPublic }) {
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
           KEYSTORE_PASSPHRASE: \${{ secrets.KEYSTORE_PASSPHRASE }}
         run: |
+          if [ -z "$KEYSTORE_PASSPHRASE" ]; then
+            echo "ERROR: KEYSTORE_PASSPHRASE secret is empty" >&2
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           if git ls-remote --exit-code --heads origin keystore-vault >/dev/null 2>&1; then

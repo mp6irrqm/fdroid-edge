@@ -269,7 +269,15 @@ async function migrateLegacyToDual(config, env) {
     config.repoTitle
   );
 
-  // 将原私有库改为事件触发模式（关闭 6 小时定时巡检），保留原有密钥与前缀不中断手机订阅
+  // 将原私有库改为事件触发模式（关闭 6 小时定时巡检），清空旧开源清单避免重复收录，保留原有密钥与前缀
+  await putRepoFile(
+    config.githubToken,
+    config.owner,
+    privateRepo,
+    "apps.yaml",
+    getPrivateAppsYaml(),
+    "chore: reset private store apps.yaml after dual-repo split"
+  );
   await putRepoFile(
     config.githubToken,
     config.owner,
@@ -287,6 +295,7 @@ async function migrateLegacyToDual(config, env) {
     "chore: switch private store workflow to event-driven mode"
   );
   await getOrCreateManualRelease(config.githubToken, config.owner, privateRepo);
+  await triggerWorkflow(config.githubToken, config.owner, privateRepo, "build.yml", "main");
 
   const upgraded = {
     ...config,
