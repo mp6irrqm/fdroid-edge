@@ -160,7 +160,8 @@ def main():
 
     # 4. 生成签名索引（index-v2.json / entry.jar）并剥离 APK 体积
     index_file = REPO_DIR / "index-v2.json"
-    if changed or not index_file.exists():
+    force_publish = os.getenv("FORCE_PUBLISH", "").strip() == "1"
+    if force_publish or changed or not index_file.exists():
         print("[UPDATE] Running fdroid update...")
         subprocess.run(["fdroid", "update", "--create-metadata"], cwd=FDROID_DIR, check=True)
         if INDEX_OUT.exists():
@@ -261,8 +262,12 @@ jobs:
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
           RELEASES_READ_TOKEN: \${{ secrets.RELEASES_READ_TOKEN }}
+          FORCE_PUBLISH: \${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
         run: |
           chmod 600 fdroid/config.yml
+          if ! git ls-remote --exit-code --heads origin fdroid-index >/dev/null 2>&1; then
+            export FORCE_PUBLISH=1
+          fi
           python3 scripts/build.py
 
       - name: Publish index to fdroid-index branch (no APKs)
