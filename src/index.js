@@ -221,8 +221,7 @@ async function handleSetup(request, env, url) {
   }
 }
 
-async function handlePanel(config, action, useRootRoutes) {
-  let syncMsg = "";
+async function runPanelAction(config, action) {
   if (action === "upgrade") {
     try {
       await putRepoFile(
@@ -242,15 +241,16 @@ async function handlePanel(config, action, useRootRoutes) {
         "chore: sync build.yml from fdroid-edge"
       );
       await triggerWorkflow(config.githubToken, config.owner, config.repo, "build.yml", "main");
-      syncMsg = "已将最新构建脚本幂等同步到私有仓库，并触发重建（约 1 分钟后刷新）。";
+      return "已将最新构建脚本同步到私有仓库并触发重建（约 1 分钟后刷新）。";
     } catch (err) {
-      syncMsg = `同步脚本失败：${err.message || String(err)}`;
+      return `同步脚本失败：${err.message || String(err)}`;
     }
-  } else if (action === "sync") {
-    const ok = await triggerWorkflow(config.githubToken, config.owner, config.repo);
-    syncMsg = ok ? "已触发 GitHub Actions 同步，请稍候约 1 分钟后刷新。" : "触发失败，请检查 GitHub Actions 状态。";
   }
+  const ok = await triggerWorkflow(config.githubToken, config.owner, config.repo);
+  return ok ? "已触发 GitHub Actions 同步，请稍候约 1 分钟后刷新。" : "触发失败，请检查 GitHub Actions 状态。";
+}
 
+async function handlePanel(config, syncMsg, useRootRoutes) {
   const [fpResp, idxResp] = await Promise.all([
     fetchBranchFile(config.githubToken, config.owner, config.repo, "fdroid-index", "fingerprint.txt"),
     fetchBranchFile(config.githubToken, config.owner, config.repo, "fdroid-index", "index-v2.json"),
@@ -389,7 +389,8 @@ export default {
       if (request.method === "GET") {
         const authed = await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser);
         if (!authed) return htmlResponse(renderLoginPage());
-        return handlePanel(config, null, true);
+        const msg = url.searchParams.get("msg") || "";
+        return handlePanel(config, msg, true);
       }
     }
 
@@ -407,7 +408,10 @@ export default {
       if (!(await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser))) {
         return Response.redirect(new URL("/", url.origin).toString(), 302);
       }
-      return handlePanel(config, url.pathname === "/upgrade" ? "upgrade" : "sync", true);
+      const msg = await runPanelAction(config, url.pathname === "/upgrade" ? "upgrade" : "sync");
+      const dest = new URL("/", url.origin);
+      dest.searchParams.set("msg", msg);
+      return Response.redirect(dest.toString(), 302);
     }
 
     if (url.pathname.startsWith("/download/") && request.method === "GET") {
@@ -433,13 +437,14 @@ export default {
 
     const subPath = url.pathname.slice(prefix.length);
     if (subPath === "/panel" && request.method === "GET") {
-      return handlePanel(config, null, false);
+      const msg = url.searchParams.get("msg") || "";
+      return handlePanel(config, msg, false);
     }
-    if (subPath === "/panel/sync" && request.method === "POST") {
-      return handlePanel(config, "sync", false);
-    }
-    if (subPath === "/panel/upgrade" && request.method === "POST") {
-      return handlePanel(config, "upgrade", false);
+    if ((subPath === "/panel/sync" || subPath === "/panel/upgrade") && request.method === "POST") {
+      const msg = await runPanelAction(config, subPath.endsWith("/upgrade") ? "upgrade" : "sync");
+      const dest = new URL(`${prefix}/panel`, url.origin);
+      dest.searchParams.set("msg", msg);
+      return Response.redirect(dest.toString(), 302);
     }
 
     const repoBase = "/fdroid/repo";
