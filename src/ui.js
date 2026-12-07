@@ -167,13 +167,10 @@ export function renderInitDonePage(config) {
     <h1 style="margin-top:10px">私有仓库已自动创建并开始首次构建</h1>
     <p>请保存下方自动生成的访问密码。日后直接访问根地址 <code>${escapeHtml(config.baseUrl)}</code> 输入此密码即可查看应用列表与订阅二维码。</p>
 
-    <label>订阅仓库地址</label>
+    <label>订阅仓库地址（已内置高熵路径 Token，免填账号密码）</label>
     <div class="row"><input readonly value="${escapeHtml(repoUrl)}"></div>
 
-    <label>Basic Auth 用户名</label>
-    <div class="row"><input readonly value="${escapeHtml(config.authUser)}"></div>
-
-    <label>访问密码（用于网页登录与 Neo Store 鉴权）</label>
+    <label>网页管理密码（登录首页查看应用列表与二维码用）</label>
     <div class="row"><input readonly value="${escapeHtml(config.authPass)}"></div>
 
     <div class="links">
@@ -250,19 +247,13 @@ export function renderPanelPage(config, fingerprint, apps = [], syncMessage = ""
       }
     </div>
     <h1>${escapeHtml(config.repoTitle)}</h1>
-    <p>电脑端打开可直接用手机 <strong>Neo Store / Droid-ify</strong> 扫码导入；手机浏览器打开可直接点击下方按钮一键拉起。</p>
+    <p>电脑端直接用手机 <strong>Neo Store / Droid-ify</strong> 扫码导入；手机浏览器点下方按钮一键拉起，无需填写账号密码。</p>
     ${syncMessage ? `<div class="badge ok" style="margin-bottom:12px">${escapeHtml(syncMessage)}</div>` : ""}
 
     <div class="sub-grid">
       <div class="sub-fields">
-        <label style="margin-top:0">完整订阅链接（含指纹）</label>
+        <label style="margin-top:0">完整订阅链接（含路径 Token 与指纹）</label>
         <div class="row"><input readonly value="${escapeHtml(fullSubscribeUrl)}"></div>
-
-        <label>Basic Auth 用户名 / 密码</label>
-        <div class="row">
-          <input readonly value="${escapeHtml(config.authUser)}">
-          <input readonly value="${escapeHtml(config.authPass)}">
-        </div>
 
         <div class="links">
           ${
@@ -287,7 +278,7 @@ export function renderPanelPage(config, fingerprint, apps = [], syncMessage = ""
         qrSvg
           ? `<div class="qr-box">
                <div class="qr-frame">${qrSvg}</div>
-               <div class="qr-tip">Neo Store 扫码导入后，在认证栏填入上方账号密码</div>
+               <div class="qr-tip">Neo Store / Droid-ify 扫码即用</div>
              </div>`
           : ""
       }

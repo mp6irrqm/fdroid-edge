@@ -154,7 +154,7 @@ async function handleSetup(request, env, url) {
     const user = await getAuthenticatedUser(token);
     const owner = user.login;
 
-    const secretPrefix = `/s/${randomHex(8)}`;
+    const secretPrefix = `/s/${randomHex(16)}`;
     const authUser = `u_${randomHex(4)}`;
     const authPass = randomPassword(24);
     const repoUrl = `${baseUrl}${secretPrefix}/fdroid/repo`;
@@ -432,31 +432,14 @@ export default {
       return redirectApk(config, fileName);
     }
 
-    // 3. F-Droid 协议路径（供 Neo Store / Droid-ify 订阅，走隐藏前缀 + Basic Auth）
+    // 3. F-Droid 协议路径（供 Neo Store / Droid-ify 订阅，走高熵路径 Token 鉴权，免 Basic Auth）
     const prefix = config.secretPrefix;
-    if (!url.pathname.startsWith(`${prefix}/`)) {
+    const candidatePrefix = url.pathname.slice(0, prefix.length);
+    if (!timingSafeEqual(candidatePrefix, prefix) || url.pathname[prefix.length] !== "/") {
       return new Response("Not Found", { status: 404 });
     }
 
-    if (!checkBasicAuth(request, config)) {
-      return new Response("Unauthorized", {
-        status: 401,
-        headers: { "WWW-Authenticate": 'Basic realm="fdroid-edge"' },
-      });
-    }
-
     const subPath = url.pathname.slice(prefix.length);
-    if (subPath === "/panel" && request.method === "GET") {
-      const msg = url.searchParams.get("msg") || "";
-      return handlePanel(config, msg, false);
-    }
-    if ((subPath === "/panel/sync" || subPath === "/panel/upgrade") && request.method === "POST") {
-      const msg = await runPanelAction(config, subPath.endsWith("/upgrade") ? "upgrade" : "sync");
-      const dest = new URL(`${prefix}/panel`, url.origin);
-      dest.searchParams.set("msg", msg);
-      return Response.redirect(dest.toString(), 302);
-    }
-
     const repoBase = "/fdroid/repo";
     if ((subPath === repoBase || subPath === `${repoBase}/`) && request.method === "GET") {
       return Response.redirect(new URL("/", url.origin).toString(), 302);
