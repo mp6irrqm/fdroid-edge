@@ -140,14 +140,38 @@ def backfill_missing_icons(repo_map: dict) -> bool:
             except Exception as exc:
                 print(f"[ICON] APK inspect failed for {pkg_name}: {exc}")
 
-        # 2. 若 APK 内纯矢量无位图，回退拉取 GitHub 仓库 Fastlane 官方图标
-        gh_repo = repo_map.get(apk_name)
-        if not raw_bytes and gh_repo:
-            for p in ("fastlane/metadata/android/en-US/images/icon.png", "metadata/en-US/images/icon.png"):
-                r = requests.get(f"https://raw.githubusercontent.com/{gh_repo}/HEAD/{p}", timeout=15)
+        # 2. 若 APK 内纯矢量无位图，按多级兜底拉取图标（不对外暴露散装私有包名）
+        meta = repo_map.get(apk_name) or {}
+        gh_repo = meta.get("repo")
+        custom_icon = meta.get("icon")
+
+        if not raw_bytes and custom_icon:
+            try:
+                r = requests.get(custom_icon, timeout=15)
                 if r.status_code == 200:
                     raw_bytes = r.content
-                    break
+            except Exception:
+                pass
+
+        if not raw_bytes and gh_repo:
+            owner = gh_repo.split("/", 1)[0]
+            cand_urls = [
+                f"https://raw.githubusercontent.com/{gh_repo}/HEAD/fastlane/metadata/android/en-US/images/icon.png",
+                f"https://raw.githubusercontent.com/{gh_repo}/HEAD/metadata/en-US/images/icon.png",
+                f"https://raw.githubusercontent.com/{gh_repo}/HEAD/app/src/main/ic_launcher-playstore.png",
+                f"https://raw.githubusercontent.com/{gh_repo}/HEAD/manager/src/main/ic_launcher-playstore.png",
+                f"https://apt.izzysoft.de/fdroid/repo/{pkg_name}/en-US/icon.png",
+                f"https://f-droid.org/repo/{pkg_name}/en-US/icon.png",
+                f"https://github.com/{owner}.png?size=256",
+            ]
+            for u in cand_urls:
+                try:
+                    r = requests.get(u, timeout=15)
+                    if r.status_code == 200 and r.content:
+                        raw_bytes = r.content
+                        break
+                except Exception:
+                    continue
 
         if raw_bytes:
             try:
@@ -173,6 +197,7 @@ def main():
     for item in cfg.get("apps", []):
         repo = item["repo"] if isinstance(item, dict) else item
         regex = item.get("regex") if isinstance(item, dict) else None
+        custom_icon = item.get("icon") if isinstance(item, dict) else None
         r = requests.get(
             f"https://api.github.com/repos/{repo}/releases/latest",
             headers=gh_headers(PAT_TOKEN),
@@ -189,7 +214,7 @@ def main():
         tag = re.sub(r"[^a-zA-Z0-9._-]", "_", rel["tag_name"])
         fname = f"gh_{repo.replace('/', '_')}_{tag}_{asset['name']}"
         redirects[fname] = asset["url"]
-        repo_map[fname] = repo
+        repo_map[fname] = {"repo": repo, "icon": custom_icon}
         dst = REPO_DIR / fname
         if not dst.exists():
             print(f"[DL] {repo} -> {fname}")
