@@ -44,6 +44,7 @@ import os
 import re
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -64,6 +65,7 @@ INCLUDE_MANUAL = os.getenv("INCLUDE_MANUAL", "1").strip() == "1"
 EXCLUDE_RE = re.compile(r"(armeabi-v7a|x86_64|x86|mips|wear|tv|debug)", re.I)
 PREFER_RE = re.compile(r"(arm64|v8a)", re.I)
 ICON_NAME_RE = re.compile(r"res/(mipmap|drawable)[^/]*/.*(ic_launcher|app_icon).*\\.(png|webp)$", re.I)
+ICON_XML_RE = re.compile(r"res/(mipmap|drawable)[^/]*/.*(ic_launcher_foreground|ic_launcher|app_icon).*\\.xml$", re.I)
 ICON_SKIP_RE = re.compile(r"(background|monochrome|notification)", re.I)
 
 
@@ -114,6 +116,137 @@ def get_fingerprint(keystore_path: Path, password: str) -> str:
     return ""
 
 
+def _android_attr(elem, name: str, default: str = "") -> str:
+    for k, v in elem.attrib.items():
+        if k == name or k.endswith("}" + name):
+            return v
+    return default
+
+
+def _android_color(val: str) -> tuple[str | None, float]:
+    if not val or not val.startswith("#"):
+        return None, 1.0
+    h = val[1:]
+    if len(h) == 6:
+        return f"#{h}", 1.0
+    if len(h) == 8:
+        alpha = int(h[:2], 16) / 255.0
+        return f"#{h[2:]}", round(alpha, 3)
+    if len(h) == 3:
+        return "#" + "".join(c * 2 for c in h), 1.0
+    return None, 1.0
+
+
+def _vector_xml_to_svg(xml_bytes: bytes) -> str | None:
+    root = ET.fromstring(xml_bytes)
+    if not root.tag.endswith("vector"):
+        return None
+    vw = float(_android_attr(root, "viewportWidth", "108") or "108")
+    vh = float(_android_attr(root, "viewportHeight", "108") or "108")
+    colors_seen = []
+
+    def render_node(node) -> str:
+        tag = node.tag.split("}")[-1]
+        if tag == "path":
+            d = _android_attr(node, "pathData")
+            if not d:
+                return ""
+            fill_raw = _android_attr(node, "fillColor")
+            stroke_raw = _android_attr(node, "strokeColor")
+            stroke_w = _android_attr(node, "strokeWidth")
+            fill_col, fill_a = _android_color(fill_raw)
+            stroke_col, stroke_a = _android_color(stroke_raw)
+            if fill_col:
+                colors_seen.append(fill_col.lower())
+            elif not stroke_col:
+                fill_col = "#3f51b5"
+                colors_seen.append(fill_col)
+            attrs = [f'd="{d}"']
+            attrs.append(f'fill="{fill_col or "none"}"')
+            if fill_col and fill_a < 1.0:
+                attrs.append(f'fill-opacity="{fill_a}"')
+            if stroke_col:
+                attrs.append(f'stroke="{stroke_col}"')
+                if stroke_a < 1.0:
+                    attrs.append(f'stroke-opacity="{stroke_a}"')
+                if stroke_w:
+                    attrs.append(f'stroke-width="{stroke_w}"')
+            return f'<path {" ".join(attrs)}/>'
+        if tag == "group":
+            tf = []
+            tx = _android_attr(node, "translateX")
+            ty = _android_attr(node, "translateY")
+            sx = _android_attr(node, "scaleX")
+            sy = _android_attr(node, "scaleY")
+            rot = _android_attr(node, "rotation")
+            px = _android_attr(node, "pivotX", "0")
+            py = _android_attr(node, "pivotY", "0")
+            if tx or ty:
+                tf.append(f"translate({tx or 0} {ty or 0})")
+            if rot:
+                tf.append(f"rotate({rot} {px} {py})")
+            if sx or sy:
+                tf.append(f"scale({sx or 1} {sy or 1})")
+            inner = "".join(render_node(c) for c in node)
+            t_attr = f' transform="{" ".join(tf)}"' if tf else ""
+            return f"<g{t_attr}>{inner}</g>"
+        return "".join(render_node(c) for c in node)
+
+    body = "".join(render_node(c) for c in root)
+    if not body:
+        return None
+    all_white = bool(colors_seen) and all(c in ("#ffffff", "#fafafa", "#f5f5f5") for c in colors_seen)
+    bg = "#3f51b5" if all_white else "#ffffff"
+    rx = round(min(vw, vh) * 0.2, 2)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vw} {vh}" width="256" height="256">'
+        f'<rect width="{vw}" height="{vh}" rx="{rx}" fill="{bg}"/>'
+        f"{body}</svg>"
+    )
+
+
+def render_vector_icon_from_apk(apk_path: Path) -> bytes | None:
+    axml_cls = None
+    for mod_name in ("androguard.core.axml", "androguard.core.bytecodes.axml"):
+        try:
+            mod = __import__(mod_name, fromlist=["AXMLPrinter"])
+            axml_cls = getattr(mod, "AXMLPrinter", None)
+            if axml_cls:
+                break
+        except Exception:
+            continue
+    if not axml_cls:
+        return None
+
+    with zipfile.ZipFile(apk_path) as zf:
+        xml_cands = [
+            info.filename
+            for info in zf.infolist()
+            if ICON_XML_RE.search(info.filename) and not ICON_SKIP_RE.search(info.filename)
+        ]
+        xml_cands.sort(key=lambda n: (0 if "foreground" in n.lower() else 1, -len(n)))
+        for fname in xml_cands:
+            try:
+                raw = zf.read(fname)
+                decoded = axml_cls(raw).get_xml()
+                if isinstance(decoded, str):
+                    decoded = decoded.encode("utf-8")
+                svg = _vector_xml_to_svg(decoded)
+                if not svg:
+                    continue
+                proc = subprocess.run(
+                    ["rsvg-convert", "-w", "256", "-h", "256", "-f", "png"],
+                    input=svg.encode("utf-8"),
+                    capture_output=True,
+                    check=True,
+                )
+                if proc.stdout:
+                    return proc.stdout
+            except Exception:
+                continue
+    return None
+
+
 def backfill_missing_icons(repo_map: dict) -> bool:
     idx_path = REPO_DIR / "index-v2.json"
     if not idx_path.exists():
@@ -150,7 +283,16 @@ def backfill_missing_icons(repo_map: dict) -> bool:
             except Exception as exc:
                 print(f"[ICON] APK inspect failed for {pkg_name}: {exc}")
 
-        # 2. 若 APK 内纯矢量无位图，按多级兜底拉取图标（不对外暴露散装私有包名）
+        # 2. 若 APK 内无位图，离线解码 Android VectorDrawable XML 并用 rsvg-convert 渲染为 PNG
+        if not raw_bytes and apk_path.exists():
+            try:
+                raw_bytes = render_vector_icon_from_apk(apk_path)
+                if raw_bytes:
+                    print(f"[ICON] Rendered VectorDrawable offline for {pkg_name}")
+            except Exception as exc:
+                print(f"[ICON] Vector render failed for {pkg_name}: {exc}")
+
+        # 3. 若仍未命中，按多级兜底拉取图标（不对外暴露私有库包名）
         meta = repo_map.get(apk_name) or {}
         gh_repo = meta.get("repo")
         custom_icon = meta.get("icon")
@@ -392,7 +534,7 @@ jobs:
       - name: Install fdroidserver
         run: |
           sudo apt-get update
-          sudo apt-get install -y fdroidserver apksigner python3-yaml python3-requests
+          sudo apt-get install -y fdroidserver apksigner librsvg2-bin python3-yaml python3-requests
 
 ${keystoreStep}
 
