@@ -16,15 +16,6 @@ apps:
 `;
 }
 
-export function getPrivateAppsYaml() {
-  return `# 私有仓库应用清单（散装私有 APK 直接在 Worker 网页端上传即可，无需修改此文件）
-# 如需追踪你名下的其他私有 GitHub 仓库，在此添加并配置 RELEASES_READ_TOKEN Secret：
-
-apps: []
-  # - repo: your-username/your-private-app
-`;
-}
-
 export function getFdroidConfigYaml(repoUrl, repoName) {
   return `repo_url: "${repoUrl}"
 repo_name: "${repoName}"

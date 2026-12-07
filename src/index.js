@@ -15,7 +15,6 @@ import { SETUP_TOKEN } from "./setup-token.generated.js";
 import {
   getCallerWorkflowYaml,
   getFdroidConfigYaml,
-  getPrivateAppsYaml,
   getPublicAppsYaml,
 } from "./templates.js";
 import {
@@ -170,7 +169,6 @@ async function initPublicRepo(token, owner, repoName, repoUrl, repoTitle) {
 
 async function initPrivateRepo(token, owner, repoName, repoUrl, repoTitle) {
   await createRepo(token, repoName, true);
-  await putRepoFile(token, owner, repoName, "apps.yaml", getPrivateAppsYaml(), "init: add private apps.yaml");
   await putRepoFile(
     token,
     owner,
@@ -267,14 +265,13 @@ async function migrateLegacyToDual(config, env) {
     config.repoTitle
   );
 
-  // 将原私有库改为纯数据仓（移除旧 scripts/build.py、改用 Reusable Workflow 触发器、清空旧开源清单）
-  await putRepoFile(
+  // 将原私有库改为纯数据仓（移除旧 apps.yaml 与 scripts/build.py、改用 Reusable Workflow 触发器）
+  await deleteRepoFile(
     config.githubToken,
     config.owner,
     privateRepo,
     "apps.yaml",
-    getPrivateAppsYaml(),
-    "chore: reset private store apps.yaml after dual-repo split"
+    "chore: remove legacy apps.yaml from private APK store"
   );
   await deleteRepoFile(
     config.githubToken,
