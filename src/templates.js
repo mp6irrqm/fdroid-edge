@@ -29,15 +29,18 @@ archive_older: 0
 }
 
 export function getBuildPyScript() {
-  return `import json
+  return `import io
+import json
 import os
 import re
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 
 import requests
 import yaml
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
 FDROID_DIR = ROOT / "fdroid"
@@ -50,6 +53,8 @@ PAT_TOKEN = os.getenv("RELEASES_READ_TOKEN", "").strip() or SELF_TOKEN
 
 EXCLUDE_RE = re.compile(r"(armeabi-v7a|x86_64|x86|mips|wear|tv|debug)", re.I)
 PREFER_RE = re.compile(r"(arm64|v8a)", re.I)
+ICON_NAME_RE = re.compile(r"res/(mipmap|drawable)[^/]*/.*(ic_launcher|app_icon).*\\.(png|webp)$", re.I)
+ICON_SKIP_RE = re.compile(r"(background|monochrome|notification)", re.I)
 
 
 def gh_headers(token: str, octet: bool = False) -> dict:
@@ -99,11 +104,69 @@ def get_fingerprint(keystore_path: Path, password: str) -> str:
     return ""
 
 
+def backfill_missing_icons(repo_map: dict) -> bool:
+    idx_path = REPO_DIR / "index-v2.json"
+    if not idx_path.exists():
+        return False
+    idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    added = False
+
+    for pkg_name, pkg in (idx.get("packages") or {}).items():
+        if pkg.get("metadata", {}).get("icon"):
+            continue
+        icon_dst = FDROID_DIR / "metadata" / pkg_name / "en-US" / "icon.png"
+        if icon_dst.exists():
+            continue
+
+        versions = list((pkg.get("versions") or {}).values())
+        if not versions:
+            continue
+        apk_name = str(versions[0].get("file", {}).get("name", "")).lstrip("/")
+        apk_path = REPO_DIR / apk_name
+        raw_bytes = None
+
+        # 1. 优先从 APK 内部提取最高分辨率 PNG/WebP 图标
+        if apk_path.exists():
+            try:
+                with zipfile.ZipFile(apk_path) as zf:
+                    cands = [
+                        info
+                        for info in zf.infolist()
+                        if ICON_NAME_RE.search(info.filename) and not ICON_SKIP_RE.search(info.filename)
+                    ]
+                    if cands:
+                        best = max(cands, key=lambda i: i.file_size)
+                        raw_bytes = zf.read(best.filename)
+            except Exception as exc:
+                print(f"[ICON] APK inspect failed for {pkg_name}: {exc}")
+
+        # 2. 若 APK 内纯矢量无位图，回退拉取 GitHub 仓库 Fastlane 官方图标
+        gh_repo = repo_map.get(apk_name)
+        if not raw_bytes and gh_repo:
+            for p in ("fastlane/metadata/android/en-US/images/icon.png", "metadata/en-US/images/icon.png"):
+                r = requests.get(f"https://raw.githubusercontent.com/{gh_repo}/HEAD/{p}", timeout=15)
+                if r.status_code == 200:
+                    raw_bytes = r.content
+                    break
+
+        if raw_bytes:
+            try:
+                icon_dst.parent.mkdir(parents=True, exist_ok=True)
+                Image.open(io.BytesIO(raw_bytes)).convert("RGBA").save(icon_dst, "PNG")
+                print(f"[ICON] Backfilled icon for {pkg_name}")
+                added = True
+            except Exception as exc:
+                print(f"[ICON] Save failed for {pkg_name}: {exc}")
+
+    return added
+
+
 def main():
     REPO_DIR.mkdir(parents=True, exist_ok=True)
     (FDROID_DIR / "metadata").mkdir(parents=True, exist_ok=True)
     cfg = yaml.safe_load((ROOT / "apps.yaml").read_text(encoding="utf-8")) or {}
     redirects = {}
+    repo_map = {}
     changed = False
 
     # 1. 拉取公开与私有 GitHub 仓库最新正式版
@@ -126,6 +189,7 @@ def main():
         tag = re.sub(r"[^a-zA-Z0-9._-]", "_", rel["tag_name"])
         fname = f"gh_{repo.replace('/', '_')}_{tag}_{asset['name']}"
         redirects[fname] = asset["url"]
+        repo_map[fname] = repo
         dst = REPO_DIR / fname
         if not dst.exists():
             print(f"[DL] {repo} -> {fname}")
@@ -164,6 +228,8 @@ def main():
     if force_publish or changed or not index_file.exists():
         print("[UPDATE] Running fdroid update...")
         subprocess.run(["fdroid", "update", "--create-metadata"], cwd=FDROID_DIR, check=True)
+        if backfill_missing_icons(repo_map):
+            subprocess.run(["fdroid", "update"], cwd=FDROID_DIR, check=True)
         if INDEX_OUT.exists():
             shutil.rmtree(INDEX_OUT)
         shutil.copytree(REPO_DIR, INDEX_OUT, ignore=shutil.ignore_patterns("*.apk"))
