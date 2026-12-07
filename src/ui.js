@@ -14,13 +14,30 @@ function formatSize(bytes = 0) {
   return mb >= 1 ? `${mb.toFixed(1)} MB` : `${(bytes / 1024).toFixed(0)} KB`;
 }
 
+function buildClassicTokenUrl() {
+  const u = new URL("https://github.com/settings/tokens/new");
+  u.searchParams.set("description", "fdroid-edge");
+  u.searchParams.set("scopes", "repo,workflow");
+  return u.toString();
+}
+
+function buildFineGrainedTokenUrl(owner, repo) {
+  const u = new URL("https://github.com/settings/personal-access-tokens/new");
+  u.searchParams.set("name", "fdroid-edge-runtime");
+  u.searchParams.set("description", `Minimal runtime token for ${owner}/${repo}`);
+  u.searchParams.set("expires_in", "365");
+  u.searchParams.set("contents", "read");
+  u.searchParams.set("actions", "write");
+  return u.toString();
+}
+
 const BASE_CSS = `
 :root { color-scheme: light dark; --bg:#f6f8fa; --card:#ffffff; --fg:#1f2328; --muted:#59636e; --border:#d0d7de; --accent:#0969da; --ok:#1a7f37; --err:#cf222e; }
 @media (prefers-color-scheme: dark) { :root { --bg:#0d1117; --card:#161b22; --fg:#e6edf3; --muted:#8b949e; --border:#30363d; --accent:#4493f8; --ok:#3fb950; --err:#f85149; } }
 * { box-sizing: border-box; }
 body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); line-height:1.6; padding:24px 16px; }
 .wrap { max-width:740px; margin:0 auto; }
-.wrap.narrow { max-width:400px; margin-top:10vh; }
+.wrap.narrow { max-width:420px; margin-top:10vh; }
 .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:24px; margin-bottom:16px; }
 h1 { margin:0 0 8px; font-size:22px; }
 h2 { margin:0 0 12px; font-size:17px; }
@@ -49,7 +66,31 @@ button.secondary, .btn.secondary { background:transparent; color:var(--fg); bord
 .app-info { min-width:0; }
 .app-name { font-weight:600; font-size:15px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .app-meta { font-size:12px; color:var(--muted); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; margin-top:2px; word-break:break-all; }
+.hint { font-size:12px; color:var(--muted); margin-top:6px; }
 `;
+
+export function renderSetupGatePage(errorMsg = "") {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Setup Verification</title><style>${BASE_CSS}</style></head>
+<body>
+<div class="wrap narrow">
+  <div class="card">
+    <h1>初始化口令验证</h1>
+    <p>请输入 Cloudflare 部署日志中打印的 <strong>Setup Token</strong> 以进入首次初始化页面。</p>
+    ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
+    <form method="POST" action="/setup-auth">
+      <label for="setupToken">Setup Token（见部署日志）</label>
+      <input id="setupToken" name="setupToken" type="password" required autofocus autocomplete="off" placeholder="粘贴部署日志中的 24 位初始化口令">
+      <div style="margin-top:16px">
+        <button type="submit" style="width:100%">验证并继续</button>
+      </div>
+    </form>
+  </div>
+</div>
+</body>
+</html>`;
+}
 
 export function renderLoginPage(errorMsg = "") {
   return `<!doctype html>
@@ -75,6 +116,7 @@ export function renderLoginPage(errorMsg = "") {
 }
 
 export function renderSetupPage(origin, errorMsg = "") {
+  const tokenUrl = buildClassicTokenUrl();
   return `<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>初始化私有 F-Droid 仓库</title><style>${BASE_CSS}</style></head>
@@ -82,11 +124,17 @@ export function renderSetupPage(origin, errorMsg = "") {
 <div class="wrap">
   <div class="card">
     <h1>初始化你的私有 F-Droid 订阅源</h1>
-    <p>填写一枚具备 repo 与 workflow 权限的 GitHub Token 后，本 Worker 将自动在你的账号下新建私有应用仓库、生成随机访问路径与鉴权密码，并在完成后永久关闭此页面。</p>
+    <p>点击下方按钮打开 GitHub（已自动勾好 <code>repo</code> 与 <code>workflow</code> 权限），拉到底部生成 Token 粘贴回来即可自动建库并永久关闭本页面。</p>
     ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
+
+    <div style="margin-bottom:14px">
+      <a class="btn secondary" href="${escapeHtml(tokenUrl)}" target="_blank" rel="noopener">① 前往 GitHub 一键生成授权 Token（已预选权限）→</a>
+      <div class="hint">提示：由于目标私有仓库尚未创建，首次建库需使用预选的 Classic Token；初始化完成后可在面板中一键生成仅限单仓库的最小权限 Token 替换。</div>
+    </div>
+
     <form method="POST" action="/setup">
-      <label for="token">GitHub Personal Access Token</label>
-      <input id="token" name="token" type="password" required placeholder="输入你的 GitHub Token" autocomplete="off">
+      <label for="token">② 粘贴刚才生成的 GitHub Token</label>
+      <input id="token" name="token" type="password" required placeholder="粘贴你的 GitHub Token" autocomplete="off">
 
       <label for="repoName">新建的私有仓库名称</label>
       <input id="repoName" name="repoName" type="text" value="fdroid-edge-store" required pattern="[A-Za-z0-9._-]+">
@@ -98,7 +146,7 @@ export function renderSetupPage(origin, errorMsg = "") {
       <input id="baseUrl" name="baseUrl" type="url" value="${escapeHtml(origin)}" required>
 
       <div style="margin-top:20px">
-        <button type="submit">一键创建私有仓库并初始化</button>
+        <button type="submit">③ 一键创建私有仓库并初始化</button>
       </div>
     </form>
   </div>
@@ -148,6 +196,7 @@ export function renderPanelPage(config, fingerprint, apps = [], syncMessage = ""
   const qrSvg = deepLink ? renderSVG(deepLink, { ecc: "M", border: 2 }) : "";
 
   const ghBase = `https://github.com/${config.owner}/${config.repo}`;
+  const fineGrainedUrl = buildFineGrainedTokenUrl(config.owner, config.repo);
   const syncAction = useRootRoutes ? "/sync" : `${config.secretPrefix}/panel/sync`;
   const dlPrefix = useRootRoutes ? "/download/" : `${config.secretPrefix}/fdroid/repo/`;
 
@@ -223,6 +272,7 @@ export function renderPanelPage(config, fingerprint, apps = [], syncMessage = ""
           <a class="btn secondary" href="${escapeHtml(ghBase)}/edit/main/apps.yaml" target="_blank" rel="noopener">编辑应用清单</a>
           <a class="btn secondary" href="${escapeHtml(ghBase)}/releases/tag/manual-apks" target="_blank" rel="noopener">上传散装 APK</a>
           <a class="btn secondary" href="${escapeHtml(ghBase)}/actions" target="_blank" rel="noopener">构建日志</a>
+          <a class="btn secondary" href="${escapeHtml(fineGrainedUrl)}" target="_blank" rel="noopener">生成最小权限 Token</a>
           <form method="POST" action="${escapeHtml(syncAction)}" style="display:inline;margin:0">
             <button type="submit" class="secondary">立即触发同步</button>
           </form>

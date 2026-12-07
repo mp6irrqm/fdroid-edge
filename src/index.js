@@ -7,6 +7,7 @@ import {
   resolveAssetRedirect,
   triggerWorkflow,
 } from "./github.js";
+import { SETUP_TOKEN } from "./setup-token.generated.js";
 import {
   getBuildPyScript,
   getBuildWorkflowYaml,
@@ -17,12 +18,15 @@ import {
   renderInitDonePage,
   renderLoginPage,
   renderPanelPage,
+  renderSetupGatePage,
   renderSetupPage,
 } from "./ui.js";
 
 const INTERNAL_FILES = new Set(["redirects.json", "fingerprint.txt"]);
 const SESSION_COOKIE = "fdroid_edge_sess";
+const SETUP_COOKIE = "fdroid_edge_setup";
 const SESSION_TTL_SEC = 7 * 24 * 3600;
+const SETUP_TTL_SEC = 1800;
 
 function randomHex(byteLen) {
   const bytes = new Uint8Array(byteLen);
@@ -64,21 +68,21 @@ async function hmacHex(secret, message) {
   return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function createSessionValue(config) {
-  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC;
-  const sig = await hmacHex(config.authPass, `${config.authUser}:${exp}`);
+async function createSignedToken(secret, subject, ttlSec) {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const sig = await hmacHex(secret, `${subject}:${exp}`);
   return `${exp}.${sig}`;
 }
 
-async function verifySessionCookie(request, config) {
+async function verifyCookie(request, cookieName, secret, subject) {
   const cookieHeader = request.headers.get("Cookie") || "";
   const match = cookieHeader
     .split(";")
     .map((s) => s.trim())
-    .find((s) => s.startsWith(`${SESSION_COOKIE}=`));
+    .find((s) => s.startsWith(`${cookieName}=`));
   if (!match) return false;
 
-  const val = match.slice(SESSION_COOKIE.length + 1);
+  const val = match.slice(cookieName.length + 1);
   const dot = val.indexOf(".");
   if (dot <= 0) return false;
 
@@ -86,7 +90,7 @@ async function verifySessionCookie(request, config) {
   const sig = val.slice(dot + 1);
   if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
 
-  const expectedSig = await hmacHex(config.authPass, `${config.authUser}:${exp}`);
+  const expectedSig = await hmacHex(secret, `${subject}:${exp}`);
   return timingSafeEqual(sig, expectedSig);
 }
 
@@ -198,11 +202,20 @@ async function handleSetup(request, env, url) {
     };
     await env.STATE_KV.put("config", JSON.stringify(config));
 
-    // 初始化完成后自动写入登录 Cookie，方便直接进入首页查看列表
-    const sessVal = await createSessionValue(config);
-    return htmlResponse(renderInitDonePage(config), 200, {
-      "Set-Cookie": `${SESSION_COOKIE}=${sessVal}; Path=/; Max-Age=${SESSION_TTL_SEC}; HttpOnly; Secure; SameSite=Strict`,
+    const sessVal = await createSignedToken(config.authPass, config.authUser, SESSION_TTL_SEC);
+    const headers = new Headers({
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
     });
+    headers.append(
+      "Set-Cookie",
+      `${SETUP_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`
+    );
+    headers.append(
+      "Set-Cookie",
+      `${SESSION_COOKIE}=${sessVal}; Path=/; Max-Age=${SESSION_TTL_SEC}; HttpOnly; Secure; SameSite=Strict`
+    );
+    return new Response(renderInitDonePage(config), { status: 200, headers });
   } catch (err) {
     return htmlResponse(renderSetupPage(url.origin, err.message || String(err)), 400);
   }
@@ -303,9 +316,31 @@ export default {
     const url = new URL(request.url);
     const config = await env.STATE_KV.get("config", "json");
 
-    // 1. 未初始化状态：仅开放 / 与 /setup 引导页
+    // 1. 未初始化状态：必须先通过部署日志中打印的 SETUP_TOKEN 验证
     if (!config) {
-      if (url.pathname === "/" || url.pathname === "/setup") {
+      if (url.pathname === "/setup-auth" && request.method === "POST") {
+        const form = await request.formData();
+        const submitted = String(form.get("setupToken") || "").trim();
+        if (!SETUP_TOKEN || !timingSafeEqual(submitted, SETUP_TOKEN)) {
+          return htmlResponse(renderSetupGatePage("Setup Token 不正确，请核对 Cloudflare 部署日志。"), 401);
+        }
+        const setupVal = await createSignedToken(SETUP_TOKEN, "setup", SETUP_TTL_SEC);
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: "/setup",
+            "Set-Cookie": `${SETUP_COOKIE}=${setupVal}; Path=/; Max-Age=${SETUP_TTL_SEC}; HttpOnly; Secure; SameSite=Strict`,
+          },
+        });
+      }
+
+      const setupAuthed = await verifyCookie(request, SETUP_COOKIE, SETUP_TOKEN, "setup");
+      if (url.pathname === "/") {
+        if (setupAuthed) return Response.redirect(new URL("/setup", url.origin).toString(), 302);
+        return htmlResponse(renderSetupGatePage());
+      }
+      if (url.pathname === "/setup") {
+        if (!setupAuthed) return Response.redirect(new URL("/", url.origin).toString(), 302);
         return handleSetup(request, env, url);
       }
       return new Response("Not Found", { status: 404 });
@@ -319,7 +354,7 @@ export default {
         if (!timingSafeEqual(password, config.authPass)) {
           return htmlResponse(renderLoginPage("密码错误，请重试。"), 401);
         }
-        const sessVal = await createSessionValue(config);
+        const sessVal = await createSignedToken(config.authPass, config.authUser, SESSION_TTL_SEC);
         return new Response(null, {
           status: 302,
           headers: {
@@ -329,7 +364,7 @@ export default {
         });
       }
       if (request.method === "GET") {
-        const authed = await verifySessionCookie(request, config);
+        const authed = await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser);
         if (!authed) return htmlResponse(renderLoginPage());
         return handlePanel(config, false, true);
       }
@@ -346,14 +381,14 @@ export default {
     }
 
     if (url.pathname === "/sync" && request.method === "POST") {
-      if (!(await verifySessionCookie(request, config))) {
+      if (!(await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser))) {
         return Response.redirect(new URL("/", url.origin).toString(), 302);
       }
       return handlePanel(config, true, true);
     }
 
     if (url.pathname.startsWith("/download/") && request.method === "GET") {
-      if (!(await verifySessionCookie(request, config))) {
+      if (!(await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser))) {
         return new Response("Unauthorized", { status: 401 });
       }
       const fileName = decodeURIComponent(url.pathname.slice("/download/".length));
