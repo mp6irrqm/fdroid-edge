@@ -170,7 +170,7 @@ def main():
         )
         fp = get_fingerprint(FDROID_DIR / "keystore.p12", os.environ["FDROID_KEYSTORE_PASS"])
         (INDEX_OUT / "fingerprint.txt").write_text(fp, encoding="utf-8")
-        Path("/tmp/need_publish").write_text("1", encoding="utf-8")
+        (ROOT / ".need_publish").write_text("1", encoding="utf-8")
         print(f"[DONE] Index built. Fingerprint: {fp}")
     else:
         print("[OK] No updates detected.")
@@ -260,10 +260,12 @@ jobs:
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
           RELEASES_READ_TOKEN: \${{ secrets.RELEASES_READ_TOKEN }}
-        run: python3 scripts/build.py
+        run: |
+          chmod 600 fdroid/config.yml
+          python3 scripts/build.py
 
       - name: Publish index to fdroid-index branch (no APKs)
-        if: hashFiles('/tmp/need_publish') != ''
+        if: hashFiles('.need_publish') != ''
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
         run: |

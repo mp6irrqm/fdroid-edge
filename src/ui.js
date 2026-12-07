@@ -198,6 +198,7 @@ export function renderPanelPage(config, fingerprint, apps = [], syncMessage = ""
   const ghBase = `https://github.com/${config.owner}/${config.repo}`;
   const fineGrainedUrl = buildFineGrainedTokenUrl(config.owner, config.repo);
   const syncAction = useRootRoutes ? "/sync" : `${config.secretPrefix}/panel/sync`;
+  const upgradeAction = useRootRoutes ? "/upgrade" : `${config.secretPrefix}/panel/upgrade`;
   const dlPrefix = useRootRoutes ? "/download/" : `${config.secretPrefix}/fdroid/repo/`;
 
   const appsHtml =
@@ -275,6 +276,9 @@ export function renderPanelPage(config, fingerprint, apps = [], syncMessage = ""
           <a class="btn secondary" href="${escapeHtml(fineGrainedUrl)}" target="_blank" rel="noopener">生成最小权限 Token</a>
           <form method="POST" action="${escapeHtml(syncAction)}" style="display:inline;margin:0">
             <button type="submit" class="secondary">立即触发同步</button>
+          </form>
+          <form method="POST" action="${escapeHtml(upgradeAction)}" style="display:inline;margin:0">
+            <button type="submit" class="secondary">更新构建脚本</button>
           </form>
         </div>
       </div>

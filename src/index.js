@@ -221,9 +221,32 @@ async function handleSetup(request, env, url) {
   }
 }
 
-async function handlePanel(config, isSyncPost, useRootRoutes) {
+async function handlePanel(config, action, useRootRoutes) {
   let syncMsg = "";
-  if (isSyncPost) {
+  if (action === "upgrade") {
+    try {
+      await putRepoFile(
+        config.githubToken,
+        config.owner,
+        config.repo,
+        "scripts/build.py",
+        getBuildPyScript(),
+        "chore: sync scripts/build.py from fdroid-edge"
+      );
+      await putRepoFile(
+        config.githubToken,
+        config.owner,
+        config.repo,
+        ".github/workflows/build.yml",
+        getBuildWorkflowYaml(),
+        "chore: sync build.yml from fdroid-edge"
+      );
+      await triggerWorkflow(config.githubToken, config.owner, config.repo, "build.yml", "main");
+      syncMsg = "已将最新构建脚本幂等同步到私有仓库，并触发重建（约 1 分钟后刷新）。";
+    } catch (err) {
+      syncMsg = `同步脚本失败：${err.message || String(err)}`;
+    }
+  } else if (action === "sync") {
     const ok = await triggerWorkflow(config.githubToken, config.owner, config.repo);
     syncMsg = ok ? "已触发 GitHub Actions 同步，请稍候约 1 分钟后刷新。" : "触发失败，请检查 GitHub Actions 状态。";
   }
@@ -366,7 +389,7 @@ export default {
       if (request.method === "GET") {
         const authed = await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser);
         if (!authed) return htmlResponse(renderLoginPage());
-        return handlePanel(config, false, true);
+        return handlePanel(config, null, true);
       }
     }
 
@@ -380,11 +403,11 @@ export default {
       });
     }
 
-    if (url.pathname === "/sync" && request.method === "POST") {
+    if ((url.pathname === "/sync" || url.pathname === "/upgrade") && request.method === "POST") {
       if (!(await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser))) {
         return Response.redirect(new URL("/", url.origin).toString(), 302);
       }
-      return handlePanel(config, true, true);
+      return handlePanel(config, url.pathname === "/upgrade" ? "upgrade" : "sync", true);
     }
 
     if (url.pathname.startsWith("/download/") && request.method === "GET") {
@@ -410,10 +433,13 @@ export default {
 
     const subPath = url.pathname.slice(prefix.length);
     if (subPath === "/panel" && request.method === "GET") {
-      return handlePanel(config, false, false);
+      return handlePanel(config, null, false);
     }
     if (subPath === "/panel/sync" && request.method === "POST") {
-      return handlePanel(config, true, false);
+      return handlePanel(config, "sync", false);
+    }
+    if (subPath === "/panel/upgrade" && request.method === "POST") {
+      return handlePanel(config, "upgrade", false);
     }
 
     const repoPrefix = "/fdroid/repo/";
