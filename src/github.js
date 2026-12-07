@@ -1,4 +1,8 @@
+import blakejs from "blakejs";
+import nacl from "tweetnacl";
+
 const GH_API = "https://api.github.com";
+const GH_UPLOADS = "https://uploads.github.com";
 
 function baseHeaders(token, accept = "application/vnd.github+json") {
   return {
@@ -9,13 +13,40 @@ function baseHeaders(token, accept = "application/vnd.github+json") {
   };
 }
 
-function utf8ToBase64(str) {
-  const bytes = new TextEncoder().encode(str);
+function bytesToBase64(bytes) {
   let binary = "";
   for (let i = 0; i < bytes.length; i++) {
     binary += String.fromCharCode(bytes[i]);
   }
   return btoa(binary);
+}
+
+function base64ToBytes(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function utf8ToBase64(str) {
+  return bytesToBase64(new TextEncoder().encode(str));
+}
+
+function sealSecret(plaintext, publicKeyB64) {
+  const pubKey = base64ToBytes(publicKeyB64);
+  const msg = new TextEncoder().encode(plaintext);
+  const eph = nacl.box.keyPair();
+  const nonceInput = new Uint8Array(eph.publicKey.length + pubKey.length);
+  nonceInput.set(eph.publicKey, 0);
+  nonceInput.set(pubKey, eph.publicKey.length);
+  const nonce = blakejs.blake2b(nonceInput, undefined, 24);
+  const encrypted = nacl.box(msg, nonce, pubKey, eph.secretKey);
+  const sealed = new Uint8Array(eph.publicKey.length + encrypted.length);
+  sealed.set(eph.publicKey, 0);
+  sealed.set(encrypted, eph.publicKey.length);
+  return bytesToBase64(sealed);
 }
 
 export async function getAuthenticatedUser(token) {
@@ -28,7 +59,7 @@ export async function getAuthenticatedUser(token) {
   return resp.json();
 }
 
-export async function createPrivateRepo(token, repoName) {
+export async function createRepo(token, repoName, isPrivate) {
   const resp = await fetch(`${GH_API}/user/repos`, {
     method: "POST",
     headers: {
@@ -37,16 +68,42 @@ export async function createPrivateRepo(token, repoName) {
     },
     body: JSON.stringify({
       name: repoName,
-      description: "Private F-Droid app list & standalone APK repository (managed by fdroid-edge)",
-      private: true,
+      description: isPrivate
+        ? "Private F-Droid standalone APK repository (managed by fdroid-edge)"
+        : "Public F-Droid open-source subscription repository (managed by fdroid-edge)",
+      private: isPrivate,
       auto_init: true,
     }),
   });
   if (!resp.ok) {
     const text = await resp.text();
-    throw new Error(`创建私有仓库失败 (HTTP ${resp.status}): ${text}`);
+    throw new Error(`创建仓库 ${repoName} 失败 (HTTP ${resp.status}): ${text}`);
   }
   return resp.json();
+}
+
+export async function setRepoSecret(token, owner, repo, secretName, secretValue) {
+  const keyResp = await fetch(`${GH_API}/repos/${owner}/${repo}/actions/secrets/public-key`, {
+    headers: baseHeaders(token),
+  });
+  if (!keyResp.ok) {
+    throw new Error(`获取仓库 ${repo} 公钥失败 (HTTP ${keyResp.status})`);
+  }
+  const { key, key_id } = await keyResp.json();
+  const encrypted_value = sealSecret(secretValue, key);
+
+  const putResp = await fetch(`${GH_API}/repos/${owner}/${repo}/actions/secrets/${secretName}`, {
+    method: "PUT",
+    headers: {
+      ...baseHeaders(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ encrypted_value, key_id }),
+  });
+  if (!putResp.ok) {
+    const text = await putResp.text();
+    throw new Error(`写入 Secret ${secretName} 失败 (HTTP ${putResp.status}): ${text}`);
+  }
 }
 
 export async function putRepoFile(token, owner, repo, path, content, message) {
@@ -79,7 +136,13 @@ export async function putRepoFile(token, owner, repo, path, content, message) {
   return resp.json();
 }
 
-export async function createManualRelease(token, owner, repo) {
+export async function getOrCreateManualRelease(token, owner, repo) {
+  const existing = await fetch(`${GH_API}/repos/${owner}/${repo}/releases/tags/manual-apks`, {
+    headers: baseHeaders(token),
+  });
+  if (existing.ok) {
+    return existing.json();
+  }
   const resp = await fetch(`${GH_API}/repos/${owner}/${repo}/releases`, {
     method: "POST",
     headers: {
@@ -89,15 +152,61 @@ export async function createManualRelease(token, owner, repo) {
     body: JSON.stringify({
       tag_name: "manual-apks",
       name: "Manual Private APKs",
-      body: "将散装私有 APK 文件直接拖拽上传到本 Release 附件中，保存后会自动触发构建并收录到订阅源。",
+      body: "私有散装 APK 托管区（支持通过 fdroid-edge 网页直接上传或删除）。",
       draft: false,
       prerelease: false,
     }),
   });
-  // 422 means already exists, safe to ignore
-  if (!resp.ok && resp.status !== 422) {
+  if (!resp.ok) {
     const text = await resp.text();
     throw new Error(`创建 manual-apks Release 失败 (HTTP ${resp.status}): ${text}`);
+  }
+  return resp.json();
+}
+
+export async function uploadReleaseAsset(token, owner, repo, releaseId, fileName, bodyStream, contentLength) {
+  const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+  // 若存在同名附件先删除，保证重复上传幂等覆盖
+  const relResp = await fetch(`${GH_API}/repos/${owner}/${repo}/releases/${releaseId}`, {
+    headers: baseHeaders(token),
+  });
+  if (relResp.ok) {
+    const rel = await relResp.json();
+    const dup = (rel.assets || []).find((a) => a.name === safeName);
+    if (dup) {
+      await deleteReleaseAsset(token, owner, repo, dup.id);
+    }
+  }
+
+  const headers = {
+    ...baseHeaders(token),
+    "Content-Type": "application/vnd.android.package-archive",
+  };
+  if (contentLength) {
+    headers["Content-Length"] = String(contentLength);
+  }
+
+  const uploadUrl = `${GH_UPLOADS}/repos/${owner}/${repo}/releases/${releaseId}/assets?name=${encodeURIComponent(safeName)}`;
+  const resp = await fetch(uploadUrl, {
+    method: "POST",
+    headers,
+    body: bodyStream,
+  });
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new Error(`上传 APK 失败 (HTTP ${resp.status}): ${text}`);
+  }
+  return resp.json();
+}
+
+export async function deleteReleaseAsset(token, owner, repo, assetId) {
+  const resp = await fetch(`${GH_API}/repos/${owner}/${repo}/releases/assets/${assetId}`, {
+    method: "DELETE",
+    headers: baseHeaders(token),
+  });
+  if (!resp.ok && resp.status !== 404) {
+    const text = await resp.text();
+    throw new Error(`删除附件失败 (HTTP ${resp.status}): ${text}`);
   }
 }
 

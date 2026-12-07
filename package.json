@@ -1,6 +1,6 @@
 {
   "name": "fdroid-edge",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,6 +8,8 @@
     "deploy": "wrangler deploy"
   },
   "dependencies": {
+    "blakejs": "^1.2.1",
+    "tweetnacl": "^1.0.3",
     "uqr": "^0.1.2"
   },
   "devDependencies": {

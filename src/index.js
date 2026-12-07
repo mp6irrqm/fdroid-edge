@@ -1,18 +1,22 @@
 import {
-  createManualRelease,
-  createPrivateRepo,
+  createRepo,
+  deleteReleaseAsset,
   fetchBranchFile,
   getAuthenticatedUser,
+  getOrCreateManualRelease,
   putRepoFile,
   resolveAssetRedirect,
+  setRepoSecret,
   triggerWorkflow,
+  uploadReleaseAsset,
 } from "./github.js";
 import { SETUP_TOKEN } from "./setup-token.generated.js";
 import {
   getBuildPyScript,
   getBuildWorkflowYaml,
   getFdroidConfigYaml,
-  getStarterAppsYaml,
+  getPrivateAppsYaml,
+  getPublicAppsYaml,
 } from "./templates.js";
 import {
   renderInitDonePage,
@@ -47,12 +51,6 @@ function timingSafeEqual(a, b) {
   const bufB = enc.encode(b);
   if (bufA.byteLength !== bufB.byteLength) return false;
   return crypto.subtle.timingSafeEqual(bufA, bufB);
-}
-
-function checkBasicAuth(request, config) {
-  const auth = request.headers.get("Authorization") || "";
-  const expected = "Basic " + btoa(`${config.authUser}:${config.authPass}`);
-  return timingSafeEqual(auth, expected);
 }
 
 async function hmacHex(secret, message) {
@@ -105,13 +103,23 @@ function htmlResponse(html, status = 200, extraHeaders = {}) {
   });
 }
 
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
 function pickLocalized(val, fallback) {
   if (!val) return fallback;
   if (typeof val === "string") return val;
   return val["zh-CN"] || val["zh-Hans"] || val["en-US"] || Object.values(val)[0] || fallback;
 }
 
-function parseAppsFromIndexV2(indexJson) {
+function parseAppsFromIndexV2(indexJson, source) {
   const packages = indexJson?.packages || {};
   const list = [];
   for (const [packageName, pkg] of Object.entries(packages)) {
@@ -121,17 +129,68 @@ function parseAppsFromIndexV2(indexJson) {
     const latest = versions[0];
     const fileName = String(latest.file?.name || "").replace(/^\/+/, "");
     if (!fileName) continue;
+    const manualMatch = fileName.match(/^manual_(\d+)_/);
     list.push({
       packageName,
       name: pickLocalized(pkg.metadata?.name, packageName),
       versionName: latest.manifest?.versionName || String(latest.manifest?.versionCode || "-"),
       size: latest.file?.size || 0,
       fileName,
-      isManual: fileName.startsWith("manual_"),
+      source,
+      assetId: manualMatch ? manualMatch[1] : null,
       added: latest.added || 0,
     });
   }
-  return list.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+  return list;
+}
+
+async function initPublicRepo(token, owner, repoName, repoUrl, repoTitle) {
+  await createRepo(token, repoName, false);
+  const passphrase = randomPassword(32);
+  await setRepoSecret(token, owner, repoName, "KEYSTORE_PASSPHRASE", passphrase);
+  await putRepoFile(token, owner, repoName, "apps.yaml", getPublicAppsYaml(), "init: add public apps.yaml");
+  await putRepoFile(
+    token,
+    owner,
+    repoName,
+    "fdroid/config.yml",
+    getFdroidConfigYaml(repoUrl, `${repoTitle} (Public)`),
+    "init: add fdroid/config.yml"
+  );
+  await putRepoFile(token, owner, repoName, "scripts/build.py", getBuildPyScript(), "init: add scripts/build.py");
+  await putRepoFile(
+    token,
+    owner,
+    repoName,
+    ".github/workflows/build.yml",
+    getBuildWorkflowYaml({ isPublic: true }),
+    "init: add public build workflow"
+  );
+  await triggerWorkflow(token, owner, repoName, "build.yml", "main");
+}
+
+async function initPrivateRepo(token, owner, repoName, repoUrl, repoTitle) {
+  await createRepo(token, repoName, true);
+  await putRepoFile(token, owner, repoName, "apps.yaml", getPrivateAppsYaml(), "init: add private apps.yaml");
+  await putRepoFile(
+    token,
+    owner,
+    repoName,
+    "fdroid/config.yml",
+    getFdroidConfigYaml(repoUrl, `${repoTitle} (Private)`),
+    "init: add fdroid/config.yml"
+  );
+  await putRepoFile(token, owner, repoName, "scripts/build.py", getBuildPyScript(), "init: add scripts/build.py");
+  await putRepoFile(
+    token,
+    owner,
+    repoName,
+    ".github/workflows/build.yml",
+    getBuildWorkflowYaml({ isPublic: false }),
+    "init: add private build workflow"
+  );
+  await getOrCreateManualRelease(token, owner, repoName);
+  await triggerWorkflow(token, owner, repoName, "build.yml", "main");
 }
 
 async function handleSetup(request, env, url) {
@@ -145,56 +204,34 @@ async function handleSetup(request, env, url) {
   try {
     const form = await request.formData();
     const token = String(form.get("token") || "").trim();
-    const repoName = String(form.get("repoName") || "fdroid-edge-store").trim();
+    const publicRepo = String(form.get("publicRepo") || "fdroid-edge-public").trim();
+    const privateRepo = String(form.get("privateRepo") || "fdroid-edge-private").trim();
     const repoTitle = String(form.get("repoTitle") || "My Private Apps").trim();
     const baseUrl = String(form.get("baseUrl") || url.origin).trim().replace(/\/+$/, "");
 
     if (!token) throw new Error("请输入 GitHub Token");
+    if (publicRepo === privateRepo) throw new Error("公开仓库与私有仓库名称不能相同");
 
     const user = await getAuthenticatedUser(token);
     const owner = user.login;
 
-    const secretPrefix = `/s/${randomHex(16)}`;
+    const publicPrefix = `/s/${randomHex(16)}`;
+    const privatePrefix = `/s/${randomHex(16)}`;
     const authUser = `u_${randomHex(4)}`;
     const authPass = randomPassword(24);
-    const repoUrl = `${baseUrl}${secretPrefix}/fdroid/repo`;
 
-    await createPrivateRepo(token, repoName);
-    await putRepoFile(token, owner, repoName, "apps.yaml", getStarterAppsYaml(), "init: add apps.yaml");
-    await putRepoFile(
-      token,
-      owner,
-      repoName,
-      "fdroid/config.yml",
-      getFdroidConfigYaml(repoUrl, repoTitle),
-      "init: add fdroid/config.yml"
-    );
-    await putRepoFile(
-      token,
-      owner,
-      repoName,
-      "scripts/build.py",
-      getBuildPyScript(),
-      "init: add scripts/build.py"
-    );
-    await putRepoFile(
-      token,
-      owner,
-      repoName,
-      ".github/workflows/build.yml",
-      getBuildWorkflowYaml(),
-      "init: add build workflow"
-    );
-
-    await createManualRelease(token, owner, repoName);
-    await triggerWorkflow(token, owner, repoName, "build.yml", "main");
+    await initPublicRepo(token, owner, publicRepo, `${baseUrl}${publicPrefix}/fdroid/repo`, repoTitle);
+    await initPrivateRepo(token, owner, privateRepo, `${baseUrl}${privatePrefix}/fdroid/repo`, repoTitle);
 
     const config = {
+      mode: "dual",
       owner,
-      repo: repoName,
+      publicRepo,
+      privateRepo,
+      publicPrefix,
+      privatePrefix,
       repoTitle,
       baseUrl,
-      secretPrefix,
       authUser,
       authPass,
       githubToken: token,
@@ -207,10 +244,7 @@ async function handleSetup(request, env, url) {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
     });
-    headers.append(
-      "Set-Cookie",
-      `${SETUP_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`
-    );
+    headers.append("Set-Cookie", `${SETUP_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`);
     headers.append(
       "Set-Cookie",
       `${SESSION_COOKIE}=${sessVal}; Path=/; Max-Age=${SESSION_TTL_SEC}; HttpOnly; Secure; SameSite=Strict`
@@ -221,64 +255,133 @@ async function handleSetup(request, env, url) {
   }
 }
 
+async function migrateLegacyToDual(config, env) {
+  const publicRepo = "fdroid-edge-public";
+  const privateRepo = config.repo;
+  const publicPrefix = `/s/${randomHex(16)}`;
+  const privatePrefix = config.secretPrefix;
+
+  await initPublicRepo(
+    config.githubToken,
+    config.owner,
+    publicRepo,
+    `${config.baseUrl}${publicPrefix}/fdroid/repo`,
+    config.repoTitle
+  );
+
+  // 将原私有库改为事件触发模式（关闭 6 小时定时巡检），保留原有密钥与前缀不中断手机订阅
+  await putRepoFile(
+    config.githubToken,
+    config.owner,
+    privateRepo,
+    "scripts/build.py",
+    getBuildPyScript(),
+    "chore: sync build.py for dual-repo private store"
+  );
+  await putRepoFile(
+    config.githubToken,
+    config.owner,
+    privateRepo,
+    ".github/workflows/build.yml",
+    getBuildWorkflowYaml({ isPublic: false }),
+    "chore: switch private store workflow to event-driven mode"
+  );
+  await getOrCreateManualRelease(config.githubToken, config.owner, privateRepo);
+
+  const upgraded = {
+    ...config,
+    mode: "dual",
+    publicRepo,
+    privateRepo,
+    publicPrefix,
+    privatePrefix,
+  };
+  await env.STATE_KV.put("config", JSON.stringify(upgraded));
+  return "已升级为双仓架构！公开开源库已创建并开始构建，原私有库已切换为事件触发模式。";
+}
+
 async function runPanelAction(config, action) {
+  const isDual = config.mode === "dual";
   if (action === "upgrade") {
     try {
-      await putRepoFile(
-        config.githubToken,
-        config.owner,
-        config.repo,
-        "scripts/build.py",
-        getBuildPyScript(),
-        "chore: sync scripts/build.py from fdroid-edge"
-      );
-      await putRepoFile(
-        config.githubToken,
-        config.owner,
-        config.repo,
-        ".github/workflows/build.yml",
-        getBuildWorkflowYaml(),
-        "chore: sync build.yml from fdroid-edge"
-      );
-      await triggerWorkflow(config.githubToken, config.owner, config.repo, "build.yml", "main");
-      return "已将最新构建脚本同步到私有仓库并触发重建（约 1 分钟后刷新）。";
+      const targets = isDual
+        ? [
+            { repo: config.publicRepo, isPublic: true },
+            { repo: config.privateRepo, isPublic: false },
+          ]
+        : [{ repo: config.repo, isPublic: false }];
+
+      for (const t of targets) {
+        await putRepoFile(
+          config.githubToken,
+          config.owner,
+          t.repo,
+          "scripts/build.py",
+          getBuildPyScript(),
+          "chore: sync scripts/build.py from fdroid-edge"
+        );
+        await putRepoFile(
+          config.githubToken,
+          config.owner,
+          t.repo,
+          ".github/workflows/build.yml",
+          getBuildWorkflowYaml({ isPublic: t.isPublic }),
+          "chore: sync build.yml from fdroid-edge"
+        );
+        await triggerWorkflow(config.githubToken, config.owner, t.repo, "build.yml", "main");
+      }
+      return "已将最新构建脚本幂等同步到全部仓库并触发重建（约 1 分钟后刷新）。";
     } catch (err) {
       return `同步脚本失败：${err.message || String(err)}`;
     }
   }
-  const ok = await triggerWorkflow(config.githubToken, config.owner, config.repo);
-  return ok ? "已触发 GitHub Actions 同步，请稍候约 1 分钟后刷新。" : "触发失败，请检查 GitHub Actions 状态。";
+
+  const repos = isDual ? [config.publicRepo, config.privateRepo] : [config.repo];
+  await Promise.all(repos.map((r) => triggerWorkflow(config.githubToken, config.owner, r, "build.yml", "main")));
+  return "已触发 GitHub Actions 同步，请稍候约 1 分钟后刷新。";
 }
 
-async function handlePanel(config, syncMsg, useRootRoutes) {
+async function fetchRepoState(token, owner, repoName, source) {
   const [fpResp, idxResp] = await Promise.all([
-    fetchBranchFile(config.githubToken, config.owner, config.repo, "fdroid-index", "fingerprint.txt"),
-    fetchBranchFile(config.githubToken, config.owner, config.repo, "fdroid-index", "index-v2.json"),
+    fetchBranchFile(token, owner, repoName, "fdroid-index", "fingerprint.txt"),
+    fetchBranchFile(token, owner, repoName, "fdroid-index", "index-v2.json"),
   ]);
-
-  const fingerprint = fpResp.ok ? (await fpResp.text()).trim() : "";
+  const fp = fpResp.ok ? (await fpResp.text()).trim() : "";
   let apps = [];
   if (idxResp.ok) {
     try {
-      apps = parseAppsFromIndexV2(await idxResp.json());
+      apps = parseAppsFromIndexV2(await idxResp.json(), source);
     } catch {
       apps = [];
     }
   }
-  return htmlResponse(renderPanelPage(config, fingerprint, apps, syncMsg, useRootRoutes));
+  return { fp, apps };
 }
 
-async function redirectApk(config, fileName) {
+async function handlePanel(config, syncMsg) {
+  if (config.mode === "dual") {
+    const [pubState, privState] = await Promise.all([
+      fetchRepoState(config.githubToken, config.owner, config.publicRepo, "public"),
+      fetchRepoState(config.githubToken, config.owner, config.privateRepo, "private"),
+    ]);
+    const apps = [...privState.apps, ...pubState.apps].sort((a, b) =>
+      a.name.localeCompare(b.name, "zh-CN")
+    );
+    return htmlResponse(
+      renderPanelPage(config, { publicFp: pubState.fp, privateFp: privState.fp, apps }, syncMsg)
+    );
+  }
+
+  const privState = await fetchRepoState(config.githubToken, config.owner, config.repo, "private");
+  const apps = privState.apps.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+  return htmlResponse(renderPanelPage(config, { privateFp: privState.fp, apps }, syncMsg));
+}
+
+async function redirectApk(token, owner, repoName, fileName) {
   if (!fileName || fileName.includes("..") || !fileName.toLowerCase().endsWith(".apk")) {
     return new Response("Not Found", { status: 404 });
   }
-  const mapResp = await fetchBranchFile(
-    config.githubToken,
-    config.owner,
-    config.repo,
-    "fdroid-index",
-    "redirects.json"
-  );
+  const mapResp = await fetchBranchFile(token, owner, repoName, "fdroid-index", "redirects.json");
   if (!mapResp.ok) {
     return new Response("Index Not Ready", { status: 503 });
   }
@@ -287,30 +390,24 @@ async function redirectApk(config, fileName) {
   if (!assetApiUrl) {
     return new Response("Not Found", { status: 404 });
   }
-  const location = await resolveAssetRedirect(config.githubToken, assetApiUrl);
+  const location = await resolveAssetRedirect(token, assetApiUrl);
   if (!location) {
     return new Response("Upstream Asset Unavailable", { status: 502 });
   }
   return Response.redirect(location, 302);
 }
 
-async function handleRepoRequest(request, config, rawRelPath) {
+async function handleRepoRequest(request, token, owner, repoName, rawRelPath) {
   const relPath = rawRelPath.replace(/^\/+/, "");
   if (!relPath || relPath.endsWith("/") || relPath.includes("..") || INTERNAL_FILES.has(relPath)) {
     return new Response("Not Found", { status: 404 });
   }
 
   if (relPath.toLowerCase().endsWith(".apk")) {
-    return redirectApk(config, relPath);
+    return redirectApk(token, owner, repoName, relPath);
   }
 
-  const upstream = await fetchBranchFile(
-    config.githubToken,
-    config.owner,
-    config.repo,
-    "fdroid-index",
-    relPath
-  );
+  const upstream = await fetchBranchFile(token, owner, repoName, "fdroid-index", relPath);
   if (!upstream.ok) {
     return new Response("Not Found", { status: 404 });
   }
@@ -342,6 +439,12 @@ async function handleRepoRequest(request, config, rawRelPath) {
     status: 200,
     headers,
   });
+}
+
+function matchPathToken(pathname, expectedPrefix) {
+  if (!expectedPrefix || pathname.length <= expectedPrefix.length) return false;
+  const candidate = pathname.slice(0, expectedPrefix.length);
+  return timingSafeEqual(candidate, expectedPrefix) && pathname[expectedPrefix.length] === "/";
 }
 
 export default {
@@ -379,7 +482,7 @@ export default {
       return new Response("Not Found", { status: 404 });
     }
 
-    // 2. 网页入口（根路径 /）：输入密码后查看 App 列表、下载 APK 与订阅信息
+    // 2. 网页管理入口（根路径 /）：密码登录 + 上传/删除私有 APK + 查看统一应用列表
     if (url.pathname === "/") {
       if (request.method === "POST") {
         const form = await request.formData();
@@ -399,8 +502,7 @@ export default {
       if (request.method === "GET") {
         const authed = await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser);
         if (!authed) return htmlResponse(renderLoginPage());
-        const msg = url.searchParams.get("msg") || "";
-        return handlePanel(config, msg, true);
+        return handlePanel(config, url.searchParams.get("msg") || "");
       }
     }
 
@@ -412,6 +514,73 @@ export default {
           "Set-Cookie": `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`,
         },
       });
+    }
+
+    const privateRepo = config.mode === "dual" ? config.privateRepo : config.repo;
+
+    if (url.pathname === "/upload-apk" && request.method === "POST") {
+      if (!(await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser))) {
+        return jsonResponse({ ok: false, error: "登录已过期，请刷新页面重新登录" }, 401);
+      }
+      try {
+        const fileName = String(url.searchParams.get("name") || "").trim();
+        if (!fileName || !fileName.toLowerCase().endsWith(".apk")) {
+          return jsonResponse({ ok: false, error: "仅支持 .apk 文件" }, 400);
+        }
+        const release = await getOrCreateManualRelease(config.githubToken, config.owner, privateRepo);
+        await uploadReleaseAsset(
+          config.githubToken,
+          config.owner,
+          privateRepo,
+          release.id,
+          fileName,
+          request.body,
+          request.headers.get("Content-Length")
+        );
+        await triggerWorkflow(config.githubToken, config.owner, privateRepo, "build.yml", "main");
+        return jsonResponse({
+          ok: true,
+          message: `已上传 ${fileName} 到私有源并触发构建（约 1 分钟后刷新可见）。`,
+        });
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err.message || String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/delete-apk" && request.method === "POST") {
+      if (!(await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser))) {
+        return Response.redirect(new URL("/", url.origin).toString(), 302);
+      }
+      const form = await request.formData();
+      const assetId = String(form.get("assetId") || "").trim();
+      let msg = "未找到可删除的附件 ID。";
+      if (/^\d+$/.test(assetId)) {
+        try {
+          await deleteReleaseAsset(config.githubToken, config.owner, privateRepo, assetId);
+          await triggerWorkflow(config.githubToken, config.owner, privateRepo, "build.yml", "main");
+          msg = "已删除该私有 APK 并触发重建（约 1 分钟后刷新）。";
+        } catch (err) {
+          msg = `删除失败：${err.message || String(err)}`;
+        }
+      }
+      const dest = new URL("/", url.origin);
+      dest.searchParams.set("msg", msg);
+      return Response.redirect(dest.toString(), 302);
+    }
+
+    if (url.pathname === "/migrate-dual" && request.method === "POST") {
+      if (!(await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser))) {
+        return Response.redirect(new URL("/", url.origin).toString(), 302);
+      }
+      let msg;
+      try {
+        msg = config.mode === "dual" ? "当前已是双仓架构。" : await migrateLegacyToDual(config, env);
+      } catch (err) {
+        msg = `升级失败：${err.message || String(err)}`;
+      }
+      const dest = new URL("/", url.origin);
+      dest.searchParams.set("msg", msg);
+      return Response.redirect(dest.toString(), 302);
     }
 
     if ((url.pathname === "/sync" || url.pathname === "/upgrade") && request.method === "POST") {
@@ -428,26 +597,38 @@ export default {
       if (!(await verifyCookie(request, SESSION_COOKIE, config.authPass, config.authUser))) {
         return new Response("Unauthorized", { status: 401 });
       }
-      const fileName = decodeURIComponent(url.pathname.slice("/download/".length));
-      return redirectApk(config, fileName);
+      const rest = url.pathname.slice("/download/".length);
+      const slash = rest.indexOf("/");
+      if (slash <= 0) return new Response("Not Found", { status: 404 });
+      const source = rest.slice(0, slash);
+      const fileName = decodeURIComponent(rest.slice(slash + 1));
+      const targetRepo =
+        source === "public" && config.mode === "dual" ? config.publicRepo : privateRepo;
+      return redirectApk(config.githubToken, config.owner, targetRepo, fileName);
     }
 
-    // 3. F-Droid 协议路径（供 Neo Store / Droid-ify 订阅，走高熵路径 Token 鉴权，免 Basic Auth）
-    const prefix = config.secretPrefix;
-    const candidatePrefix = url.pathname.slice(0, prefix.length);
-    if (!timingSafeEqual(candidatePrefix, prefix) || url.pathname[prefix.length] !== "/") {
-      return new Response("Not Found", { status: 404 });
-    }
+    // 3. F-Droid 协议路径（公开源 + 私有源均走高熵路径 Token 鉴权，免 Basic Auth）
+    const endpoints =
+      config.mode === "dual"
+        ? [
+            { prefix: config.publicPrefix, repo: config.publicRepo },
+            { prefix: config.privatePrefix, repo: config.privateRepo },
+          ]
+        : [{ prefix: config.secretPrefix, repo: config.repo }];
 
-    const subPath = url.pathname.slice(prefix.length);
-    const repoBase = "/fdroid/repo";
-    if ((subPath === repoBase || subPath === `${repoBase}/`) && request.method === "GET") {
-      return Response.redirect(new URL("/", url.origin).toString(), 302);
-    }
-    const repoPrefix = "/fdroid/repo/";
-    if (subPath.startsWith(repoPrefix) && (request.method === "GET" || request.method === "HEAD")) {
-      const relPath = subPath.slice(repoPrefix.length);
-      return handleRepoRequest(request, config, relPath);
+    for (const ep of endpoints) {
+      if (matchPathToken(url.pathname, ep.prefix)) {
+        const subPath = url.pathname.slice(ep.prefix.length);
+        const repoBase = "/fdroid/repo";
+        if ((subPath === repoBase || subPath === `${repoBase}/`) && request.method === "GET") {
+          return Response.redirect(new URL("/", url.origin).toString(), 302);
+        }
+        const repoPrefix = "/fdroid/repo/";
+        if (subPath.startsWith(repoPrefix) && (request.method === "GET" || request.method === "HEAD")) {
+          const relPath = subPath.slice(repoPrefix.length);
+          return handleRepoRequest(request, config.githubToken, config.owner, ep.repo, relPath);
+        }
+      }
     }
 
     return new Response("Not Found", { status: 404 });

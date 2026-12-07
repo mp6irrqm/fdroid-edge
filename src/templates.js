@@ -1,23 +1,32 @@
-export function getStarterAppsYaml() {
-  return `# 应用订阅清单（修改并保存后会自动触发重建）
-# 支持公开 GitHub 仓库与个人私有仓库，默认自动跳过预发布版并优先保留 arm64-v8a / 通用包
-# 散装私有 APK 请直接上传到本仓库右侧 Releases -> manual-apks 附件中
+export function getPublicAppsYaml() {
+  return `# 公开开源应用订阅清单（修改并保存后会自动触发重建，公开仓库 Actions 永久免费）
+# 默认自动跳过预发布版并优先保留 arm64-v8a / 通用包
 
 apps:
   - repo: NeoApplications/Neo-Store
   - repo: Droid-ify/client
   - repo: RikkaApps/Shizuku
 
-  # 如需精确匹配文件名，可添加 regex 字段：
-  # - repo: owner/your-private-app
+  # 可选：自定义文件名匹配正则或图标地址
+  # - repo: owner/app
   #   regex: "arm64.*\\\\.apk$"
+  #   icon: "https://example.com/icon.png"
+`;
+}
+
+export function getPrivateAppsYaml() {
+  return `# 私有仓库应用清单（散装私有 APK 直接在 Worker 网页端上传即可，无需修改此文件）
+# 如需追踪你名下的其他私有 GitHub 仓库，在此添加并配置 RELEASES_READ_TOKEN Secret：
+
+apps: []
+  # - repo: your-username/your-private-app
 `;
 }
 
 export function getFdroidConfigYaml(repoUrl, repoName) {
   return `repo_url: "${repoUrl}"
 repo_name: "${repoName}"
-repo_description: "Personal Private F-Droid Repository"
+repo_description: "Personal F-Droid Repository (managed by fdroid-edge)"
 
 keystore: "keystore.p12"
 repo_keyalias: "fdroid-repo"
@@ -50,6 +59,7 @@ INDEX_OUT = ROOT / "index-out"
 SELF_REPO = os.getenv("GITHUB_REPOSITORY", "")
 SELF_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 PAT_TOKEN = os.getenv("RELEASES_READ_TOKEN", "").strip() or SELF_TOKEN
+INCLUDE_MANUAL = os.getenv("INCLUDE_MANUAL", "1").strip() == "1"
 
 EXCLUDE_RE = re.compile(r"(armeabi-v7a|x86_64|x86|mips|wear|tv|debug)", re.I)
 PREFER_RE = re.compile(r"(arm64|v8a)", re.I)
@@ -193,8 +203,8 @@ def main():
     repo_map = {}
     changed = False
 
-    # 1. 拉取公开与私有 GitHub 仓库最新正式版
-    for item in cfg.get("apps", []):
+    # 1. 拉取 apps.yaml 中的 GitHub 仓库最新正式版
+    for item in cfg.get("apps") or []:
         repo = item["repo"] if isinstance(item, dict) else item
         regex = item.get("regex") if isinstance(item, dict) else None
         custom_icon = item.get("icon") if isinstance(item, dict) else None
@@ -221,8 +231,8 @@ def main():
             download_asset(asset, dst, PAT_TOKEN)
             changed = True
 
-    # 2. 拉取本仓库 manual-apks Release 中的散装私有 APK
-    if SELF_REPO:
+    # 2. 私有仓库：拉取 manual-apks Release 中的散装私有 APK
+    if INCLUDE_MANUAL and SELF_REPO:
         r = requests.get(
             f"https://api.github.com/repos/{SELF_REPO}/releases/tags/manual-apks",
             headers=gh_headers(SELF_TOKEN),
@@ -240,7 +250,7 @@ def main():
                     download_asset(asset, dst, SELF_TOKEN)
                     changed = True
 
-    # 3. 自动清理已被替换的旧版本或已从清单移除的 APK
+    # 3. 自动清理已被替换的旧版本或已移除的 APK
     for existing in REPO_DIR.glob("*.apk"):
         if existing.name not in redirects:
             print(f"[CLEAN] {existing.name}")
@@ -274,39 +284,59 @@ if __name__ == "__main__":
 `;
 }
 
-export function getBuildWorkflowYaml() {
-  return `name: Build F-Droid Index
-
-on:
+export function getBuildWorkflowYaml({ isPublic }) {
+  const triggerBlock = isPublic
+    ? `on:
   schedule:
     - cron: "0 */6 * * *"
   push:
     branches: ["main"]
     paths: ["apps.yaml", "fdroid/config.yml", "scripts/build.py"]
+  workflow_dispatch:`
+    : `on:
+  push:
+    branches: ["main"]
+    paths: ["apps.yaml", "fdroid/config.yml", "scripts/build.py"]
   release:
     types: [published, edited, deleted]
-  workflow_dispatch:
+  workflow_dispatch:`;
 
-permissions:
-  contents: write
-
-concurrency:
-  group: fdroid-build
-  cancel-in-progress: false
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install fdroidserver
+  // 公开仓库将 keystore.p12 用 AES-256-CBC + Secrets.KEYSTORE_PASSPHRASE 加密后存入 keystore-vault
+  // 私有仓库直接保存在受保护的私有 keystore-vault 分支中
+  const keystoreStep = isPublic
+    ? `      - name: Restore or initialize encrypted keystore (keystore-vault branch)
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          KEYSTORE_PASSPHRASE: \${{ secrets.KEYSTORE_PASSPHRASE }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y fdroidserver apksigner python3-yaml python3-requests
-
-      - name: Restore or initialize persistent keystore (keystore-vault branch)
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin keystore-vault >/dev/null 2>&1; then
+            git fetch origin keystore-vault --depth=1
+            git show origin/keystore-vault:keystore.p12.enc > /tmp/keystore.p12.enc
+            openssl enc -d -aes-256-cbc -pbkdf2 -in /tmp/keystore.p12.enc -out fdroid/keystore.p12 -pass env:KEYSTORE_PASSPHRASE
+          else
+            keytool -genkeypair -keystore fdroid/keystore.p12 -storetype PKCS12 \\
+              -alias fdroid-repo -keyalg RSA -keysize 4096 -validity 10000 \\
+              -storepass "$KEYSTORE_PASSPHRASE" -keypass "$KEYSTORE_PASSPHRASE" \\
+              -dname "CN=Public F-Droid Repo"
+            TMP_VAULT=$(mktemp -d)
+            openssl enc -e -aes-256-cbc -pbkdf2 -in fdroid/keystore.p12 -out "$TMP_VAULT/keystore.p12.enc" -pass env:KEYSTORE_PASSPHRASE
+            (
+              cd "$TMP_VAULT"
+              git init -b keystore-vault
+              git config user.name "github-actions[bot]"
+              git config user.email "github-actions[bot]@users.noreply.github.com"
+              git add keystore.p12.enc
+              git commit -m "init: encrypted persistent keystore"
+              git remote add origin "https://x-access-token:\${GITHUB_TOKEN}@github.com/\${GITHUB_REPOSITORY}.git"
+              git push -u origin keystore-vault
+            )
+          fi
+          echo "FDROID_KEYSTORE_PASS=$KEYSTORE_PASSPHRASE" >> "$GITHUB_ENV"`
+    : `      - name: Restore or initialize persistent keystore (keystore-vault branch)
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -335,9 +365,32 @@ jobs:
             )
           fi
           echo "::add-mask::$PASS"
-          echo "FDROID_KEYSTORE_PASS=$PASS" >> "$GITHUB_ENV"
-        env:
-          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          echo "FDROID_KEYSTORE_PASS=$PASS" >> "$GITHUB_ENV"`;
+
+  return `name: Build F-Droid Index
+
+${triggerBlock}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fdroid-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install fdroidserver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fdroidserver apksigner python3-yaml python3-requests
+
+${keystoreStep}
 
       - name: Restore APK & metadata cache
         uses: actions/cache@v4
@@ -353,6 +406,7 @@ jobs:
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
           RELEASES_READ_TOKEN: \${{ secrets.RELEASES_READ_TOKEN }}
+          INCLUDE_MANUAL: "${isPublic ? "0" : "1"}"
           FORCE_PUBLISH: \${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
         run: |
           chmod 600 fdroid/config.yml
