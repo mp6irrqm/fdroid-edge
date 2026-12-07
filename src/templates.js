@@ -101,6 +101,7 @@ def get_fingerprint(keystore_path: Path, password: str) -> str:
 
 def main():
     REPO_DIR.mkdir(parents=True, exist_ok=True)
+    (FDROID_DIR / "metadata").mkdir(parents=True, exist_ok=True)
     cfg = yaml.safe_load((ROOT / "apps.yaml").read_text(encoding="utf-8")) or {}
     redirects = {}
     changed = False
@@ -211,7 +212,7 @@ jobs:
       - name: Install fdroidserver
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fdroidserver python3-yaml python3-requests
+          sudo apt-get install -y fdroidserver apksigner python3-yaml python3-requests
 
       - name: Restore or initialize persistent keystore (keystore-vault branch)
         run: |

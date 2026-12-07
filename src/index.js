@@ -442,6 +442,10 @@ export default {
       return handlePanel(config, "upgrade", false);
     }
 
+    const repoBase = "/fdroid/repo";
+    if ((subPath === repoBase || subPath === `${repoBase}/`) && request.method === "GET") {
+      return Response.redirect(new URL("/", url.origin).toString(), 302);
+    }
     const repoPrefix = "/fdroid/repo/";
     if (subPath.startsWith(repoPrefix) && (request.method === "GET" || request.method === "HEAD")) {
       const relPath = subPath.slice(repoPrefix.length);
