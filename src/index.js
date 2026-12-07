@@ -294,7 +294,8 @@ async function redirectApk(config, fileName) {
   return Response.redirect(location, 302);
 }
 
-async function handleRepoRequest(request, config, relPath) {
+async function handleRepoRequest(request, config, rawRelPath) {
+  const relPath = rawRelPath.replace(/^\/+/, "");
   if (!relPath || relPath.endsWith("/") || relPath.includes("..") || INTERNAL_FILES.has(relPath)) {
     return new Response("Not Found", { status: 404 });
   }
@@ -323,10 +324,19 @@ async function handleRepoRequest(request, config, relPath) {
   else if (relPath.endsWith(".webp")) headers.set("Content-Type", "image/webp");
   else headers.set("Content-Type", upstream.headers.get("Content-Type") || "application/octet-stream");
 
+  for (const h of ["ETag", "Last-Modified", "Content-Length"]) {
+    const val = upstream.headers.get(h);
+    if (val) headers.set(h, val);
+  }
   headers.set(
     "Cache-Control",
     isIndex ? "no-store, no-cache, must-revalidate" : "private, max-age=86400"
   );
+
+  const etag = headers.get("ETag");
+  if (etag && request.headers.get("If-None-Match") === etag) {
+    return new Response(null, { status: 304, headers });
+  }
 
   return new Response(request.method === "HEAD" ? null : upstream.body, {
     status: 200,

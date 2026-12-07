@@ -191,7 +191,7 @@ export function renderPanelPage(config, fingerprint, apps = [], syncMessage = ""
   const fullSubscribeUrl = fingerprint ? `${repoUrl}?fingerprint=${fingerprint}` : repoUrl;
   const hostAndPath = repoUrl.replace(/^https?:\/\//, "");
   const deepLink = fingerprint
-    ? `fdroidrepos://${encodeURIComponent(config.authUser)}:${encodeURIComponent(config.authPass)}@${hostAndPath}?fingerprint=${fingerprint}`
+    ? `fdroidrepos://${hostAndPath}?fingerprint=${fingerprint}`
     : "";
   const qrSvg = deepLink ? renderSVG(deepLink, { ecc: "M", border: 2 }) : "";
 
@@ -287,7 +287,7 @@ export function renderPanelPage(config, fingerprint, apps = [], syncMessage = ""
         qrSvg
           ? `<div class="qr-box">
                <div class="qr-frame">${qrSvg}</div>
-               <div class="qr-tip">Neo Store / Droid-ify 扫码订阅</div>
+               <div class="qr-tip">Neo Store 扫码导入后，在认证栏填入上方账号密码</div>
              </div>`
           : ""
       }
