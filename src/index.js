@@ -1,6 +1,7 @@
 import {
   createRepo,
   deleteReleaseAsset,
+  deleteRepoFile,
   fetchBranchFile,
   getAuthenticatedUser,
   getOrCreateManualRelease,
@@ -12,8 +13,7 @@ import {
 } from "./github.js";
 import { SETUP_TOKEN } from "./setup-token.generated.js";
 import {
-  getBuildPyScript,
-  getBuildWorkflowYaml,
+  getCallerWorkflowYaml,
   getFdroidConfigYaml,
   getPrivateAppsYaml,
   getPublicAppsYaml,
@@ -157,14 +157,13 @@ async function initPublicRepo(token, owner, repoName, repoUrl, repoTitle) {
     getFdroidConfigYaml(repoUrl, `${repoTitle} (Public)`),
     "init: add fdroid/config.yml"
   );
-  await putRepoFile(token, owner, repoName, "scripts/build.py", getBuildPyScript(), "init: add scripts/build.py");
   await putRepoFile(
     token,
     owner,
     repoName,
     ".github/workflows/build.yml",
-    getBuildWorkflowYaml({ isPublic: true }),
-    "init: add public build workflow"
+    getCallerWorkflowYaml({ isPublic: true }),
+    "init: add reusable workflow caller"
   );
   await triggerWorkflow(token, owner, repoName, "build.yml", "main");
 }
@@ -180,14 +179,13 @@ async function initPrivateRepo(token, owner, repoName, repoUrl, repoTitle) {
     getFdroidConfigYaml(repoUrl, `${repoTitle} (Private)`),
     "init: add fdroid/config.yml"
   );
-  await putRepoFile(token, owner, repoName, "scripts/build.py", getBuildPyScript(), "init: add scripts/build.py");
   await putRepoFile(
     token,
     owner,
     repoName,
     ".github/workflows/build.yml",
-    getBuildWorkflowYaml({ isPublic: false }),
-    "init: add private build workflow"
+    getCallerWorkflowYaml({ isPublic: false }),
+    "init: add reusable workflow caller"
   );
   await getOrCreateManualRelease(token, owner, repoName);
   await triggerWorkflow(token, owner, repoName, "build.yml", "main");
@@ -269,7 +267,7 @@ async function migrateLegacyToDual(config, env) {
     config.repoTitle
   );
 
-  // 将原私有库改为事件触发模式（关闭 6 小时定时巡检），清空旧开源清单避免重复收录，保留原有密钥与前缀
+  // 将原私有库改为纯数据仓（移除旧 scripts/build.py、改用 Reusable Workflow 触发器、清空旧开源清单）
   await putRepoFile(
     config.githubToken,
     config.owner,
@@ -278,21 +276,20 @@ async function migrateLegacyToDual(config, env) {
     getPrivateAppsYaml(),
     "chore: reset private store apps.yaml after dual-repo split"
   );
-  await putRepoFile(
+  await deleteRepoFile(
     config.githubToken,
     config.owner,
     privateRepo,
     "scripts/build.py",
-    getBuildPyScript(),
-    "chore: sync build.py for dual-repo private store"
+    "chore: remove duplicated build.py (moved to fdroid-edge reusable workflow)"
   );
   await putRepoFile(
     config.githubToken,
     config.owner,
     privateRepo,
     ".github/workflows/build.yml",
-    getBuildWorkflowYaml({ isPublic: false }),
-    "chore: switch private store workflow to event-driven mode"
+    getCallerWorkflowYaml({ isPublic: false }),
+    "chore: switch private store to reusable workflow caller"
   );
   await getOrCreateManualRelease(config.githubToken, config.owner, privateRepo);
   await triggerWorkflow(config.githubToken, config.owner, privateRepo, "build.yml", "main");
@@ -306,7 +303,7 @@ async function migrateLegacyToDual(config, env) {
     privatePrefix,
   };
   await env.STATE_KV.put("config", JSON.stringify(upgraded));
-  return "已升级为双仓架构！公开开源库已创建并开始构建，原私有库已切换为事件触发模式。";
+  return "已升级为双仓架构！公开开源库已创建，私有库已清空冗余脚本并切换为 Reusable Workflow。";
 }
 
 async function runPanelAction(config, action) {
@@ -321,25 +318,24 @@ async function runPanelAction(config, action) {
         : [{ repo: config.repo, isPublic: false }];
 
       for (const t of targets) {
-        await putRepoFile(
+        await deleteRepoFile(
           config.githubToken,
           config.owner,
           t.repo,
           "scripts/build.py",
-          getBuildPyScript(),
-          "chore: sync scripts/build.py from fdroid-edge"
+          "chore: remove obsolete scripts/build.py (now centralized in fdroid-edge)"
         );
         await putRepoFile(
           config.githubToken,
           config.owner,
           t.repo,
           ".github/workflows/build.yml",
-          getBuildWorkflowYaml({ isPublic: t.isPublic }),
-          "chore: sync build.yml from fdroid-edge"
+          getCallerWorkflowYaml({ isPublic: t.isPublic }),
+          "chore: switch to fdroid-edge reusable workflow caller"
         );
         await triggerWorkflow(config.githubToken, config.owner, t.repo, "build.yml", "main");
       }
-      return "已将最新构建脚本幂等同步到全部仓库并触发重建（约 1 分钟后刷新）。";
+      return "已将全部数据仓库切换为 Reusable Workflow 并清理冗余 build.py，已触发重建。";
     } catch (err) {
       return `同步脚本失败：${err.message || String(err)}`;
     }

@@ -136,6 +136,26 @@ export async function putRepoFile(token, owner, repo, path, content, message) {
   return resp.json();
 }
 
+export async function deleteRepoFile(token, owner, repo, path, message) {
+  const url = `${GH_API}/repos/${owner}/${repo}/contents/${path}`;
+  const check = await fetch(url, { headers: baseHeaders(token) });
+  if (!check.ok) return;
+  const existing = await check.json();
+  if (!existing.sha) return;
+  const resp = await fetch(url, {
+    method: "DELETE",
+    headers: {
+      ...baseHeaders(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ message, sha: existing.sha }),
+  });
+  if (!resp.ok && resp.status !== 404) {
+    const text = await resp.text();
+    throw new Error(`删除文件 ${path} 失败 (HTTP ${resp.status}): ${text}`);
+  }
+}
+
 export async function getOrCreateManualRelease(token, owner, repo) {
   const existing = await fetch(`${GH_API}/repos/${owner}/${repo}/releases/tags/manual-apks`, {
     headers: baseHeaders(token),
